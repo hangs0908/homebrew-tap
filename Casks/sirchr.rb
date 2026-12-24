@@ -8,8 +8,8 @@ cask "sirchr" do
   homepage "https://github.com/hangs0908/sirchr"
 
   auto_updates true
-  depends_on macos: ">= :ventura"
   depends_on arch: :arm64
+  depends_on macos: :ventura
 
   app "sirchr.app"
 end
