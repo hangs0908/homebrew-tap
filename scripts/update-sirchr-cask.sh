@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Update Casks/sirchr.rb from the latest hangs0908/sirchr GitHub release.
 # Only version and sha256 change, and only when the release is newer.
+# The downloaded zip sha256 must match the release asset digest.
 #
 # Test injection (optional):
 #   SIRCHR_RELEASE_JSON  path to a GitHub release JSON payload
@@ -18,7 +19,14 @@ if [[ ! -f "$CASK" ]]; then
 fi
 
 WORKDIR="$(mktemp -d)"
-trap 'rm -rf "$WORKDIR"' EXIT
+TMP_CASK=""
+cleanup() {
+  rm -rf "$WORKDIR"
+  if [[ -n "${TMP_CASK}" && -f "${TMP_CASK}" ]]; then
+    rm -f "$TMP_CASK"
+  fi
+}
+trap cleanup EXIT
 
 RELEASE_JSON="$WORKDIR/release.json"
 if [[ -n "${SIRCHR_RELEASE_JSON:-}" ]]; then
@@ -29,6 +37,9 @@ if [[ -n "${SIRCHR_RELEASE_JSON:-}" ]]; then
   cp "$SIRCHR_RELEASE_JSON" "$RELEASE_JSON"
 else
   curl -fsSL \
+    --retry 3 \
+    --retry-delay 2 \
+    --max-time 30 \
     -H "Accept: application/vnd.github+json" \
     -H "User-Agent: hangs0908-homebrew-tap-sirchr-updater" \
     -H "X-GitHub-Api-Version: 2022-11-28" \
@@ -47,12 +58,18 @@ cask_path, release_path, workdir = sys.argv[1], sys.argv[2], sys.argv[3]
 VERSION_RE = re.compile(r'^(\s*version\s+")([^"]+)(".*)$', re.M)
 SHA_RE = re.compile(r'^(\s*sha256\s+")([^"]+)(".*)$', re.M)
 NUMERIC_RE = re.compile(r"^\d+(?:\.\d+)*$")
+DIGEST_RE = re.compile(r"^sha256:([0-9a-fA-F]{64})$")
 
 
-def parse_numeric(version: str):
+def strip_v(version: str) -> str:
     version = version.strip()
     if version[:1] in ("v", "V"):
         version = version[1:]
+    return version
+
+
+def parse_numeric(version: str):
+    version = strip_v(version)
     if not NUMERIC_RE.fullmatch(version):
         raise ValueError(f"non-numeric version: {version!r}")
     return version, tuple(int(part) for part in version.split("."))
@@ -85,11 +102,10 @@ if release.get("draft") or release.get("prerelease"):
     sys.exit(0)
 
 tag = release.get("tag_name") or ""
-try:
-    release_version, _ = parse_numeric(tag)
-except ValueError as exc:
-    print(str(exc), file=sys.stderr)
-    sys.exit(1)
+if not NUMERIC_RE.fullmatch(strip_v(tag)):
+    sys.exit(0)
+
+release_version, _ = parse_numeric(tag)
 
 try:
     newer = compare_numeric(release_version, cask_version) > 0
@@ -110,12 +126,23 @@ for item in release.get("assets") or []:
 if asset is None:
     sys.exit(0)
 
+digest = asset.get("digest")
+if not digest:
+    print(f"missing digest for {asset_name}", file=sys.stderr)
+    sys.exit(1)
+
+digest_match = DIGEST_RE.fullmatch(str(digest).strip())
+if not digest_match:
+    print(f"invalid digest for {asset_name}: {digest}", file=sys.stderr)
+    sys.exit(1)
+
 download_url = asset.get("browser_download_url") or ""
 meta_path = os.path.join(workdir, "update.meta")
 with open(meta_path, "w", encoding="utf-8") as fh:
     fh.write(f"version={release_version}\n")
     fh.write(f"asset_name={asset_name}\n")
     fh.write(f"download_url={download_url}\n")
+    fh.write(f"digest={digest_match.group(1).lower()}\n")
 PY
 
 META="$WORKDIR/update.meta"
@@ -126,8 +153,9 @@ fi
 version="$(sed -n 's/^version=//p' "$META")"
 asset_name="$(sed -n 's/^asset_name=//p' "$META")"
 download_url="$(sed -n 's/^download_url=//p' "$META")"
+expected_digest="$(sed -n 's/^digest=//p' "$META")"
 
-if [[ -z "$version" || -z "$asset_name" ]]; then
+if [[ -z "$version" || -z "$asset_name" || -z "$expected_digest" ]]; then
   echo "incomplete update metadata" >&2
   exit 1
 fi
@@ -145,6 +173,9 @@ else
     exit 1
   fi
   curl -fsSL \
+    --retry 3 \
+    --retry-delay 2 \
+    --max-time 300 \
     -H "User-Agent: hangs0908-homebrew-tap-sirchr-updater" \
     -o "$ZIP_FILE" \
     "$download_url"
@@ -161,7 +192,15 @@ if [[ ! "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
   exit 1
 fi
 
-python3 - "$CASK" "$version" "$SHA256" <<'PY'
+if [[ "$SHA256" != "$expected_digest" ]]; then
+  echo "digest mismatch for $asset_name: computed $SHA256, release digest sha256:$expected_digest" >&2
+  exit 1
+fi
+
+TMP_CASK="$(mktemp "$(dirname "$CASK")/.sirchr.rb.XXXXXX")"
+cp -p "$CASK" "$TMP_CASK"
+
+python3 - "$TMP_CASK" "$version" "$SHA256" <<'PY'
 import re
 import sys
 
@@ -186,3 +225,6 @@ with open(cask_path, "w", encoding="utf-8") as fh:
 
 print(f"sirchr {version}")
 PY
+
+mv "$TMP_CASK" "$CASK"
+TMP_CASK=""
